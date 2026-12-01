@@ -12,7 +12,8 @@
   },
   "tasks": {
     "test": "deno test --allow-net --allow-read --allow-env --allow-write=/tmp/pgtemp",
-    "status": "deno run --allow-net --allow-read --allow-env status.ts",
+    "status": "./status.ts",
+    "probe": "deno run --no-config --allow-net=jsr.io,api.github.com --allow-read --allow-env=HOME --allow-write --allow-run probe.ts",
     "hooks": "git config core.hooksPath .githooks"
   },
   "publish": {
@@ -21,6 +22,7 @@
       "mod.test.ts",
       "smoke.ts",
       "status.ts",
+      "probe.ts",
       ".github",
       ".githooks"
     ]

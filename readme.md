@@ -116,7 +116,14 @@ Two caveats, from the backend swap:
   at the closed pre-reset client.
 - Session state does not survive a reset, so don't reset mid-transaction.
 
-## Status
+## Checks
 
-`deno task status` checks that JSR serves the version in `deno.json`, that CI passed on main, and that both kinds of
-boot stay fast. snitch runs it every hour. Only the Mac times boots, because the limits fit an M-series Mac.
+`.githooks/pre-commit` runs the offline checks: gitleaks, shellcheck, `deno fmt`, `deno lint`, `deno check`, the tests,
+and `deno publish --dry-run`. `jj ci` and `jj push` run it. In a git clone, run `deno task hooks` once. Two tests time a
+boot from a snapshot and a boot with no snapshot. They run only on the Mac, because their limits fit an M-series Mac.
+
+`./status.ts` is the live status check, and snitch runs it every hour. On pc, `pgtemp-probe.timer` in
+`/etc/nixos/flake.nix` runs `deno task probe` each hour. The probe checks that JSR serves the version in `deno.json`,
+that CI passed on main, and that `deno audit` finds no advisory, and stores the results in
+`~/.local/state/pgtemp-probe.json`. `./status.ts` reads that file and fails when a check failed or the file is over 2 h
+old. On the Mac, it prints one line and exits 0.

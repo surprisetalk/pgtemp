@@ -740,3 +740,38 @@ Deno.test("contrib extensions load together and actually work", async () => {
     assertEquals(row.v, expected, name);
   }
 });
+
+// The fastest of 3 boots and closes, so that one slow run on a loaded host does not fail the test.
+const fastest = async (boot: () => Promise<{ close: () => Promise<void> }>) => {
+  const ms: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    const start = performance.now();
+    await (await boot()).close();
+    ms.push(performance.now() - start);
+  }
+  return Math.min(...ms);
+};
+// REVIEW: Time boots on the Mac only. pc's Ryzen 3700X boots ~3x slower than an M4 Pro in CPU time too, so its load is
+// not the cause. Alternative: a second pair of limits for pc. It keeps a regression net there, but each host then
+// needs its own calibration.
+// 300ms and 1000ms are ~3x the snapshot and cold boots on an idle M-series Mac.
+for (
+  const [name, limit, boot] of [
+    ["A pgtemp() from a snapshot boots in 300ms.", 300, () => pgtemp({ snapshot: base })],
+    ["A pgtemp() with no snapshot boots in 1000ms.", 1000, () => pgtemp()],
+  ] as const
+) {
+  Deno.test({
+    name,
+    ignore: Deno.build.os !== "darwin",
+    fn: async () => {
+      const ms = await fastest(boot);
+      if (ms > limit) {
+        throw new Error(
+          `${name}\n\n  Expected: the fastest of 3 boots within ${limit}ms.\n  Received: ${ms.toFixed(0)}ms.\n\n` +
+            `  Likely fix: rerun on an idle Mac. If it still fails, profile pgtemp() in mod.ts.`,
+        );
+      }
+    },
+  });
+}
