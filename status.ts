@@ -7,10 +7,11 @@
 // status`, the usual command. It then needs the network once per dependency bump.
 import { type Check, PROBE, type Probe } from "./probe.ts";
 
-// NOTE: Only pc prints conditions, because only pc runs the probe. The Mac prints one line and exits 0. Alternative: a
+// NOTE: Only pc prints conditions, because only pc runs the probe. The Mac prints {} and exits 0. Alternative: a
 // probe on each host. Its checks give the same answer on both hosts, so it doubles the job and its install for no signal.
 if (Deno.build.os !== "linux") {
-  console.log("pgtemp: the live checks run on pc (probe.ts, pgtemp-probe.timer), so this host has none.");
+  // snitch reads {} as "no conditions on this host".
+  console.log("{}");
   Deno.exit(0);
 }
 

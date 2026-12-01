@@ -126,4 +126,4 @@ boot from a snapshot and a boot with no snapshot. They run only on the Mac, beca
 `/etc/nixos/flake.nix` runs `deno task probe` each hour. The probe checks that JSR serves the version in `deno.json`,
 that CI passed on main, and that `deno audit` finds no advisory, and stores the results in
 `~/.local/state/pgtemp-probe.json`. `./status.ts` reads that file and fails when a check failed or the file is over 2 h
-old. On the Mac, it prints one line and exits 0.
+old. On the Mac, it prints `{}` and exits 0: snitch reads that as no conditions on this host.
