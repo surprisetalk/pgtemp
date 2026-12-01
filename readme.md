@@ -122,8 +122,11 @@ Two caveats, from the backend swap:
 and `deno publish --dry-run`. `jj ci` and `jj push` run it. In a git clone, run `deno task hooks` once. Two tests time a
 boot from a snapshot and a boot with no snapshot. They run only on the Mac, because their limits fit an M-series Mac.
 
-`./status.ts` is the live status check, and snitch runs it every hour. On pc, `pgtemp-probe.timer` in
-`/etc/nixos/flake.nix` runs `deno task probe` each hour. The probe checks that JSR serves the version in `deno.json`,
-that CI passed on main, and that `deno audit` finds no advisory, and stores the results in
-`~/.local/state/pgtemp-probe.json`. `./status.ts` reads that file and fails when a check failed or the file is over 2 h
-old. On the Mac, it prints `{}` and exits 0: snitch reads that as no conditions on this host.
+GitHub Actions runs the checks that need the network. On each push to main and each pull request, `ci.yml` runs
+`deno audit`, the deno checks, and the tests, plus a smoke test on Node and on Bun. On each push to main, `publish.yml`
+runs the checks again, then publishes the version in `deno.json` to JSR, or skips it when JSR already serves it. A
+failed run is the alert.
+
+- NOTE: pgtemp has no live status check, and its snitch row has no command. Alternative: an hourly probe on pc that
+  checks JSR, CI, and `deno audit`, and a status check that reads its result. It finds a new advisory between pushes,
+  but it costs a timer on pc, a stored file, and two scripts. For a library, the next push finds it.
