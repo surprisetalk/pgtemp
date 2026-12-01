@@ -12,7 +12,7 @@ deno fmt --check || { printf '\n  fix with: deno fmt\n\n'; exit 1; }
 deno lint
 # --cached-only: a cold cache fails here and does not download. deno publish has no such flag, but it reads only the
 # modules that this deno check found in the cache.
-deno check --cached-only mod.ts mod.test.ts status.ts probe.ts || { printf '\n  fix: run `deno install` once, online\n\n'; exit 1; }
+deno check --cached-only mod.ts mod.test.ts status.ts probe.ts || { printf '\n  fix: run deno install once, online\n\n'; exit 1; }
 deno task test --cached-only
 # jj leaves the change in @, so git always sees a dirty tree.
 deno publish --dry-run --allow-dirty
