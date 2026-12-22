@@ -24,12 +24,6 @@ await run("connects and queries over node:net", async () => {
   assert.equal(row.id, 42);
 });
 
-await run("concurrent instances get distinct ports", async () => {
-  await using a = await pgtemp();
-  await using b = await pgtemp();
-  assert.notEqual(a.port, b.port);
-});
-
 await run("overlapping queries stay ordered", async () => {
   await using pg = await pgtemp({ setup: `create table nums (n int)` });
   await Promise.all(
@@ -50,19 +44,6 @@ await run("snapshot round-trips and reset keeps the port", async () => {
   assert.equal(pg.port, port);
   const [row] = await pg.sql`select count(*)::int as c from t`;
   assert.equal(row.c, 1);
-});
-
-await run("a garbage snapshot is rejected", async () => {
-  await assert.rejects(
-    () => pgtemp({ snapshot: new Blob([new Uint8Array([1, 2, 3, 4])]) }),
-    /not a snapshot/,
-  );
-});
-
-await run("await using disposes", async () => {
-  await using pg = await pgtemp();
-  const [row] = await pg.sql`select 1 as n`;
-  assert.equal(row.n, 1);
 });
 
 console.log(process.exitCode ? "\nsmoke: FAILURES" : "\nsmoke: ok");

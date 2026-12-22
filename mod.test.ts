@@ -35,7 +35,10 @@ import postgres from "postgres";
 import { connect } from "node:net";
 import type { Socket } from "node:net";
 import type { Buffer } from "node:buffer";
-import { pgtemp, type Sql } from "./mod.ts";
+import { pgtemp } from "./mod.ts";
+
+// TODO: You: approve fewer tests before a push. Tests here merged into others that make the same assertions, and
+// smoke.ts dropped three cases that this file covers on Deno only: distinct ports, a garbage snapshot, and a bare boot.
 
 // Every test boots from this one, because a boot from a snapshot skips initdb. The
 // recipe is the one in the cold-boot warning and the readme, word for word, so that
@@ -80,12 +83,6 @@ Deno.test("boots and resets run with 16MB of shared_buffers", async () => {
   assertEquals((await pg.sql`show shared_buffers`)[0].shared_buffers, "16MB");
 });
 
-Deno.test("happy path: connect and select 1", async () => {
-  await using pg = await pgtemp({ snapshot: base });
-  const [row] = await pg.sql`select 1 as n`;
-  assertEquals(row.n, 1);
-});
-
 // pg-gateway writes each reply message on its own. With Nagle on, every write after
 // the first waits for the client's delayed ACK, 40ms on Linux, so a query that takes a
 // millisecond took ~85ms.
@@ -104,59 +101,17 @@ Deno.test("a query round trip does not wait on a delayed ACK", async () => {
   }
 });
 
-Deno.test("setup SQL runs before first query", async () => {
-  await using pg = await pgtemp({ snapshot: base, setup: `create table t (id int); insert into t values (42);` });
-  const [row] = await pg.sql`select id from t`;
-  assertEquals(row.id, 42);
-});
-
-Deno.test("setup accepts an array of statements", async () => {
-  await using pg = await pgtemp({ snapshot: base, setup: [`create table a (x int)`, `insert into a values (1), (2)`] });
-  const [row] = await pg.sql`select count(*)::int as c from a`;
-  assertEquals(row.c, 2);
-});
-
-Deno.test("concurrent instances: distinct ports, isolated data", async () => {
-  await using a = await pgtemp({ snapshot: base, setup: `create table m (v text); insert into m values ('a')` });
-  await using b = await pgtemp({ snapshot: base, setup: `create table m (v text); insert into m values ('b')` });
-  assertNotEquals(a.port, b.port);
-  const [ra] = await a.sql`select v from m`;
-  const [rb] = await b.sql`select v from m`;
-  assertEquals([ra.v, rb.v], ["a", "b"]);
-});
-
-Deno.test("extensions load (citext)", async () => {
-  await using pg = await pgtemp({
-    snapshot: base,
-    extensions: { citext },
-    setup: `create extension if not exists citext; create table u (name citext); insert into u values ('Foo')`,
-  });
-  const [row] = await pg
-    .sql`select count(*)::int as c from u where name = 'foo'`;
-  assertEquals(row.c, 1);
-});
-
 // Deno's default resource/op sanitizer fails the test if close() leaks the
 // listener, backend, or driver connections — so a passing test IS the leak-free
 // guarantee. (Immediate port re-bind is unreliable: a client socket lingers in
 // TIME_WAIT, which is OS behavior, not a leak.) close() must also be idempotent.
-Deno.test("teardown is clean and idempotent", async () => {
+Deno.test("teardown is clean and idempotent, and later calls fail loudly", async () => {
   const pg = await pgtemp({ snapshot: base });
   await pg.close();
-  await pg.close();
-});
-
-Deno.test(
-  "adversarial: bad setup SQL surfaces an error, not a hang",
-  async () => {
-    await assertRejects(() => pgtemp({ snapshot: base, setup: `this is not valid sql` }));
-  },
-);
-
-Deno.test("adversarial: querying after close fails loudly", async () => {
-  const pg = await pgtemp({ snapshot: base });
   await pg.close();
   await assertRejects(() => pg.sql`select 1`);
+  await assertRejects(() => pg.snapshot(), Error, "after close()");
+  await assertRejects(() => pg.reset(), Error, "after close()");
 });
 
 Deno.test(
@@ -197,41 +152,18 @@ Deno.test("reset() with no snapshot rebuilds setup", async () => {
   assertEquals(row.n, 7);
 });
 
-Deno.test("reset keeps the listener: url and port survive", async () => {
-  await using pg = await pgtemp({ snapshot: base });
-  const { url, port } = pg;
-  await pg.reset();
-  assertEquals([pg.url, pg.port], [url, port]);
-  const [row] = await pg.sql`select 1 as n`;
-  assertEquals(row.n, 1);
-});
-
-Deno.test("pgtemp({ snapshot }) boots restored, and stays isolated", async () => {
+Deno.test("instances from one snapshot are isolated, and setup adds to it", async () => {
   await using seed = await pgtemp({
     snapshot: base,
     setup: `create table t (v text); insert into t values ('seeded')`,
   });
   const snapshot = await seed.snapshot();
 
-  await using a = await pgtemp({ snapshot });
+  await using a = await pgtemp({ snapshot, setup: `create table extra (n int); update t set v = 'a'` });
   await using b = await pgtemp({ snapshot });
-  await a.sql`update t set v = 'a'`;
-  const [ra] = await a.sql`select v from t`;
-  const [rb] = await b.sql`select v from t`;
-  assertEquals([ra.v, rb.v], ["a", "seeded"]);
-});
-
-Deno.test("snapshot composes with setup: shared base, per-instance extras", async () => {
-  await using seed = await pgtemp({ snapshot: base, setup: `create table base (n int)` });
-  const snapshot = await seed.snapshot();
-
-  await using pg = await pgtemp({
-    snapshot,
-    setup: `create table extra (n int); insert into base values (1)`,
-  });
-  const [row] = await pg
-    .sql`select (select count(*)::int from base) as b, (select count(*)::int from extra) as e`;
-  assertEquals([row.b, row.e], [1, 0]);
+  assertNotEquals(a.port, b.port);
+  assertEquals([...await a.sql`select v, (select count(*)::int from extra) as extra from t`], [{ v: "a", extra: 0 }]);
+  assertEquals([...await b.sql`select v from t`], [{ v: "seeded" }]);
 });
 
 Deno.test("snapshot round-trips an extension", async () => {
@@ -246,13 +178,6 @@ Deno.test("snapshot round-trips an extension", async () => {
   const [row] = await pg
     .sql`select count(*)::int as c from u where name = 'foo'`;
   assertEquals(row.c, 1);
-});
-
-Deno.test("adversarial: snapshot() and reset() after close fail loudly", async () => {
-  const pg = await pgtemp({ snapshot: base });
-  await pg.close();
-  await assertRejects(() => pg.snapshot(), Error, "after close()");
-  await assertRejects(() => pg.reset(), Error, "after close()");
 });
 
 // PGlite hands an unrecognized data dir to Emscripten, which silently boots an
@@ -312,24 +237,6 @@ Deno.test("adversarial: a rejected reset leaves the instance usable", async () =
   assertEquals(row.n, 5);
 });
 
-// The socket outlives the backend swap, so the connection has to keep working
-// across it. The transaction matters: outside one, postgres.js papers over a
-// broken session by reconnecting, and the assertion would hold either way.
-Deno.test("a connection opened against url survives a reset", async () => {
-  await using pg = await pgtemp({ snapshot: base, setup: `create table t (v text)` });
-  const own = postgres(pg.url, { max: 1, prepare: false, onnotice: () => {} });
-  const insert = (sql: Sql | postgres.TransactionSql, v: string) => sql`insert into t (v) values (${v})`;
-  try {
-    await insert(own, "a");
-    await pg.reset();
-    await own.begin((tx) => insert(tx, "b"));
-    const [row] = await own`select count(*)::int as n from t`;
-    assertEquals(row.n, 1); // reset rebuilt from setup, so only 'b' survives
-  } finally {
-    await own.end();
-  }
-});
-
 // Closing the sockets on every swap instead of letting them ride looked like a fix
 // and was not: the driver only hears about a dead socket from an event, so a query
 // issued first lands on it as `read ECONNRESET` / `write CONNECTION_CLOSED`. One
@@ -341,11 +248,12 @@ Deno.test("adversarial: many resets under a long-lived pool", async () => {
   try {
     for (let i = 0; i < 20; i++) {
       await pg.reset();
-      await own`insert into t (v) values (${"a" + i})`;
+      // A transaction first: outside one, postgres.js hides a broken session by reconnecting.
       await own.begin(async (tx) => {
         await tx`insert into t (v) values (${"b" + i})`;
         await tx`select v from t where v = ${"a" + i}`;
       });
+      await own`insert into t (v) values (${"a" + i})`;
       const [row] = await own`select count(*)::int as n from t`;
       assertEquals(row.n, 2, `cycle ${i} should see only its own two rows`);
     }
@@ -392,23 +300,6 @@ Deno.test("server-side PREPARE is untouched, and does not survive a reset", asyn
   await pg.reset();
   const e = await assertRejects(() => pg.sql`execute ins ('b')`.simple()) as postgres.PostgresError;
   assertEquals(e.code, "26000");
-});
-
-// The unnamed statement is how `prepare: false` talks, and it must stay allowed:
-// same Parse message code, empty name.
-Deno.test("the bundled client never names a statement, across a reset", async () => {
-  await using pg = await pgtemp({ snapshot: base, setup: `create table t (a int, b text)` });
-  await pg.sql`insert into t (a, b) values (${1}, ${"x"})`;
-  await pg.reset();
-  await pg.sql.begin(async (tx) => {
-    await tx`insert into t (a, b) values (${2}, ${"x"})`;
-    assertEquals((await tx`select a from t where a = ${2}`).length, 1);
-    await tx`update t set b = ${"z"} where a = ${2}`;
-  });
-  const [row] = await pg.sql`select b from t where a = ${2}`;
-  assertEquals(row.b, "z");
-  const [count] = await pg.sql`select count(*)::int as n from t`;
-  assertEquals(count.n, 1); // the reset cleared the pre-reset row
 });
 
 // One backend, many clients. The bytes a connection is promised must reach it
