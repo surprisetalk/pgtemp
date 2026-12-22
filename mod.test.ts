@@ -498,27 +498,58 @@ const untilReady = (socket: Socket) =>
     socket.once("error", reject);
   });
 
-Deno.test("adversarial: a client that dies mid-transaction does not strand the backend", async () => {
-  await using pg = await pgtemp({ snapshot: base, setup: `create table t (v text)` });
-  const socket = connect(pg.port, "127.0.0.1");
-  await new Promise<void>((resolve, reject) => {
-    socket.once("connect", resolve);
-    socket.once("error", reject);
-  });
-
+const open = async (port: number) => {
+  const socket = connect(port, "127.0.0.1");
+  socket.on("error", () => {}); // a destroyed peer can surface as ECONNRESET
   socket.write(startup());
   assertEquals(await untilReady(socket), "I");
-  socket.write(query("begin; insert into t (v) values ('ghost')"));
-  assertEquals(await untilReady(socket), "T"); // open transaction, uncommitted row
-  socket.destroy();
+  return socket;
+};
 
-  // The instance must still answer — not deadlock behind a lease nobody will
-  // release — and must not have inherited the abandoned transaction.
-  const [row] = await pg.sql`select count(*)::int as n from t`;
-  assertEquals(row.n, 0, "the dead client's uncommitted row survived");
-  await pg.sql`insert into t (v) values ('after')`;
-  const [after] = await pg.sql`select count(*)::int as n from t`;
-  assertEquals(after.n, 1, "writes after the abandoned transaction did not commit");
+// Opens a transaction on `holder`, then queues a second one behind it.
+const block = async (holder: Socket, queued: Socket) => {
+  holder.write(query("begin; insert into t (v) values ('ghost')"));
+  assertEquals(await untilReady(holder), "T");
+  queued.write(query("begin; insert into t (v) values ('queued ghost')"));
+  await new Promise((resolve) => setTimeout(resolve, 20)); // the server reads it and waits for the backend
+};
+
+// The instance must still answer, not deadlock behind a lease nobody will release, and
+// must not inherit the abandoned transaction.
+for (
+  const [how, leave] of [
+    ["dies", (socket: Socket) => socket.destroy()],
+    ["sends Terminate", (socket: Socket) => socket.end(new Uint8Array([0x58, 0, 0, 0, 4]))],
+  ] as const
+) {
+  Deno.test(`adversarial: a client that ${how} mid-transaction does not strand the backend`, async () => {
+    await using pg = await pgtemp({ snapshot: base, setup: `create table t (v text)` });
+    const [holder, queued] = [await open(pg.port), await open(pg.port)];
+    await block(holder, queued);
+    leave(queued);
+    await new Promise((resolve) => setTimeout(resolve, 20)); // the queued client goes first
+    leave(holder);
+
+    await pg.sql`insert into t (v) values ('after')`;
+    assertEquals([...await pg.sql`select v from t`], [{ v: "after" }]);
+  });
+}
+
+Deno.test("adversarial: reset and close do not wait on another connection's open transaction", async () => {
+  await using pg = await pgtemp({ snapshot: base, setup: `create table t (v text)` });
+  const [holder, queued] = [await open(pg.port), await open(pg.port)];
+  await block(holder, queued);
+  const old = pg.sql`insert into t (v) values ('old')`.execute();
+  await pg.reset();
+  await old; // it ran on the old backend, so the new one does not have its row
+  assertEquals([...await pg.sql`select v from t`], []);
+  holder.write(query("select 1"));
+  assertEquals(await untilReady(holder), "I"); // the connection survives, its transaction does not
+
+  await block(holder, queued);
+  const last = pg.sql`insert into t (v) values ('last')`.execute();
+  await pg.close();
+  await last;
 });
 
 Deno.test("adversarial: bad setup SQL names the offending statement", async () => {
