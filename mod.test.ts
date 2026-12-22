@@ -506,6 +506,12 @@ const open = async (port: number) => {
   return socket;
 };
 
+// Parse and Flush, with no Sync.
+const parse = (name: string, sql: string) => {
+  const body = new TextEncoder().encode(`${name}\0${sql}\0\0\0`);
+  return new Uint8Array([0x50, 0, 0, 0, 4 + body.length, ...body, 0x48, 0, 0, 0, 4]);
+};
+
 const tick = () => new Promise((resolve) => setTimeout(resolve, 20)); // lets the server read what was written
 
 // Opens a transaction on `holder`, then queues a second one behind it.
@@ -522,11 +528,10 @@ for (
   const [how, leave] of [
     ["dies", (socket: Socket) => socket.destroy()],
     ["sends Terminate, and keeps its half open,", (socket: Socket) => socket.write(new Uint8Array([0x58, 0, 0, 0, 4]))],
-    // Parse of "nope" and Flush, no Sync: Postgres then ignores every message up to a Sync.
+    ["names a statement, and keeps its half open,", (socket: Socket) => socket.write(parse("s", "select 1"))],
+    // Postgres ignores every message after the failed Parse, up to a Sync.
     ["fails a statement and dies", async (socket: Socket) => {
-      socket.write(
-        new Uint8Array([0x50, 0, 0, 0, 12, 0, ...new TextEncoder().encode("nope\0"), 0, 0, 0x48, 0, 0, 0, 4]),
-      );
+      socket.write(parse("", "nope"));
       await tick();
       socket.destroy();
     }],
@@ -551,21 +556,82 @@ Deno.test("adversarial: reset and close do not wait on another connection's open
   await using pg = await pgtemp({ snapshot: base, setup: `create table t (v text)` });
   const clients = [await open(pg.port), await open(pg.port)] as const;
   await block(...clients);
-  // Sent before the client can learn that its transaction is gone.
-  clients[1].write(query("insert into t (v) values ('leak')"));
   const old = pg.sql`insert into t (v) values ('old')`.execute();
   await pg.reset();
   await old; // it ran on the old backend, so the new one does not have its row
-  await tick();
+  const [holder] = clients;
+  holder.write(query("insert into t (v) values ('leak')"));
+  assertEquals(await untilReady(holder), "E"); // the transaction is lost, the connection is not
+  holder.write(query("rollback"));
+  assertEquals(await untilReady(holder), "I");
   assertEquals([...await pg.sql`select v from t`], []);
   for (const client of clients) client.destroy();
 
   const others = [await open(pg.port), await open(pg.port)] as const;
   await block(...others);
+  others[0].write(parse("", "select 1")); // mid-statement, still inside its transaction
+  await tick();
   const last = pg.sql`insert into t (v) values ('last')`.execute();
   await pg.close();
   await last;
   for (const other of others) other.destroy();
+});
+
+Deno.test("adversarial: a statement with no Sync dies with its client", async () => {
+  await using pg = await pgtemp({ snapshot: base, setup: `create table t (v text)` });
+  const socket = await open(pg.port);
+  socket.write(parse("", "insert into t values ('unsynced')"));
+  socket.write(new Uint8Array([0x42, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0])); // Bind
+  socket.write(new Uint8Array([0x45, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0x48, 0, 0, 0, 4])); // Execute, Flush
+  await tick();
+  socket.destroy();
+  assertEquals([...await pg.sql`select v from t`], []);
+});
+
+// A disconnect here makes postgres.js write to a null socket, which crashes the process.
+Deno.test("a pool's transaction fails across a reset, and the pool stays usable", async () => {
+  await using pg = await pgtemp({ snapshot: base, setup: `create table t (v text)` });
+  const own = postgres(pg.url, { max: 1, prepare: false, onnotice: () => {} });
+  try {
+    await assertRejects(
+      () =>
+        own.begin(async (tx) => {
+          await tx`insert into t (v) values (${"old"})`;
+          await pg.reset();
+          await tx`insert into t (v) values (${"leak"})`;
+        }),
+      Error,
+      "current transaction is aborted",
+    );
+    assertEquals([...await own`select v from t`], []);
+  } finally {
+    await own.end();
+  }
+});
+
+// The reset lands at any point of a statement, so between a Parse and its Sync too. One
+// cycle leaked in about half of the runs, before each batch checked for a drain.
+Deno.test("adversarial: a transaction that ignores its errors leaks nothing across a reset", async () => {
+  await using pg = await pgtemp({ snapshot: base, setup: `create table t (v text)` });
+  const own = postgres(pg.url, { max: 1, prepare: false, onnotice: () => {} });
+  try {
+    for (let i = 0; i < 8; i++) {
+      let swapped = false;
+      const tx = own.begin(async (sql) => {
+        while (!swapped) await sql`insert into t (v) values (${"leak"})`.catch(() => {});
+        throw new Error("user rollback");
+      });
+      const ended = assertRejects(() => tx, Error, "user rollback");
+      await new Promise((resolve) => setTimeout(resolve, 5 + i));
+      await pg.reset();
+      await tick();
+      swapped = true;
+      await ended;
+      assertEquals((await pg.sql`select count(*)::int as n from t`)[0].n, 0, `cycle ${i}`);
+    }
+  } finally {
+    await own.end();
+  }
 });
 
 Deno.test("reset and close let a pg.sql transaction finish", async () => {

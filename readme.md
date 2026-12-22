@@ -114,7 +114,8 @@ Two caveats, from the backend swap:
 
 - Read `pg.sql` and `pg.db` off the object each time. They are getters; a destructured `const { sql } = pg` still points
   at the closed pre-reset client.
-- Session state does not survive a reset. A connection of your own that is inside a transaction is disconnected.
+- Session state does not survive a reset. A transaction open on a connection of your own fails until you roll it back.
+  Don't `await pg.reset()` inside `pg.sql.begin`: each waits for the other.
 
 ## Checks
 
