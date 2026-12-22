@@ -131,3 +131,24 @@ publishes the version in `deno.json` to JSR, or skips it when JSR already serves
 - NOTE: pgtemp has no live status check, and its snitch row has no command. Alternative: an hourly probe on pc that
   checks JSR, CI, and `deno audit`, and a status check that reads its result. It finds a new advisory between pushes,
   but it costs a timer on pc, a stored file, and two scripts. For a library, the next push finds it.
+
+## TODO
+
+- TODO: You call `pg.reset()` while your own pool commits a transaction, and the pool never hangs. Fix before the next
+  version bump: 0.3.1 on JSR does not have this hang.
+  1. Add a failing test: a raw client sends `begin`, then Parse, Bind, Execute of `commit` and Flush. Call `reset()`
+     without await, send Sync, then await it. Today the client gets `Z(E)`, and the next `pg.sql` query hangs.
+  2. Cause: `inTx` in `mod.ts` is stale between an Execute and its Sync, so the client gets a failed transaction that it
+     does not know about.
+  3. In `drain()`, add `await lease()` after `await sql.end()`. In `reset()`, call `unlease()` in a `finally` around the
+     boot. The swap then never lands inside a statement.
+  4. Delete `inTx`, `ready`, and `onStartup`. The lease covers them. Test `status` instead of `inTx`.
+  5. Tradeoff: `reset()` and `close()` then wait for a client that never sends Sync, also inside a transaction. Say so
+     in the `NOTE:` above `drain()`, and delete the "mid-statement" step from the reset and close test.
+  6. Fuzz it with a pool that runs short `begin`, `select 1`, commit transactions while `reset()` lands at random times.
+- TODO: You run `copy t from stdin` and get an error, not a frozen process.
+  1. Add a failing test in a subprocess with a time limit, because the freeze is synchronous and no timer fires.
+  2. Cause: `execProtocolRaw` throws `ExitStatus`, and the next call into that PGlite never returns. The `catch` in
+     `onMessage` makes that call through `abandon()`.
+  3. Treat a throw from `execProtocolRaw` as a dead backend: set `closed`, call `stop()`, and never call `db` again.
+     Roll back only for a refused prepared statement.
