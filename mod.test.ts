@@ -499,19 +499,21 @@ const untilReady = (socket: Socket) =>
   });
 
 const open = async (port: number) => {
-  const socket = connect(port, "127.0.0.1");
+  const socket = connect({ port, host: "127.0.0.1", allowHalfOpen: true });
   socket.on("error", () => {}); // a destroyed peer can surface as ECONNRESET
   socket.write(startup());
   assertEquals(await untilReady(socket), "I");
   return socket;
 };
 
+const tick = () => new Promise((resolve) => setTimeout(resolve, 20)); // lets the server read what was written
+
 // Opens a transaction on `holder`, then queues a second one behind it.
 const block = async (holder: Socket, queued: Socket) => {
   holder.write(query("begin; insert into t (v) values ('ghost')"));
   assertEquals(await untilReady(holder), "T");
   queued.write(query("begin; insert into t (v) values ('queued ghost')"));
-  await new Promise((resolve) => setTimeout(resolve, 20)); // the server reads it and waits for the backend
+  await tick();
 };
 
 // The instance must still answer, not deadlock behind a lease nobody will release, and
@@ -519,37 +521,72 @@ const block = async (holder: Socket, queued: Socket) => {
 for (
   const [how, leave] of [
     ["dies", (socket: Socket) => socket.destroy()],
-    ["sends Terminate", (socket: Socket) => socket.end(new Uint8Array([0x58, 0, 0, 0, 4]))],
+    ["sends Terminate, and keeps its half open,", (socket: Socket) => socket.write(new Uint8Array([0x58, 0, 0, 0, 4]))],
+    // Parse of "nope" and Flush, no Sync: Postgres then ignores every message up to a Sync.
+    ["fails a statement and dies", async (socket: Socket) => {
+      socket.write(
+        new Uint8Array([0x50, 0, 0, 0, 12, 0, ...new TextEncoder().encode("nope\0"), 0, 0, 0x48, 0, 0, 0, 4]),
+      );
+      await tick();
+      socket.destroy();
+    }],
   ] as const
 ) {
   Deno.test(`adversarial: a client that ${how} mid-transaction does not strand the backend`, async () => {
     await using pg = await pgtemp({ snapshot: base, setup: `create table t (v text)` });
     const [holder, queued] = [await open(pg.port), await open(pg.port)];
     await block(holder, queued);
-    leave(queued);
-    await new Promise((resolve) => setTimeout(resolve, 20)); // the queued client goes first
-    leave(holder);
+    await leave(queued);
+    await tick(); // the queued client goes first
+    await leave(holder);
 
     await pg.sql`insert into t (v) values ('after')`;
     assertEquals([...await pg.sql`select v from t`], [{ v: "after" }]);
+    holder.destroy();
+    queued.destroy();
   });
 }
 
 Deno.test("adversarial: reset and close do not wait on another connection's open transaction", async () => {
   await using pg = await pgtemp({ snapshot: base, setup: `create table t (v text)` });
-  const [holder, queued] = [await open(pg.port), await open(pg.port)];
-  await block(holder, queued);
+  const clients = [await open(pg.port), await open(pg.port)] as const;
+  await block(...clients);
+  // Sent before the client can learn that its transaction is gone.
+  clients[1].write(query("insert into t (v) values ('leak')"));
   const old = pg.sql`insert into t (v) values ('old')`.execute();
   await pg.reset();
   await old; // it ran on the old backend, so the new one does not have its row
+  await tick();
   assertEquals([...await pg.sql`select v from t`], []);
-  holder.write(query("select 1"));
-  assertEquals(await untilReady(holder), "I"); // the connection survives, its transaction does not
+  for (const client of clients) client.destroy();
 
-  await block(holder, queued);
+  const others = [await open(pg.port), await open(pg.port)] as const;
+  await block(...others);
   const last = pg.sql`insert into t (v) values ('last')`.execute();
   await pg.close();
   await last;
+  for (const other of others) other.destroy();
+});
+
+Deno.test("reset and close let a pg.sql transaction finish", async () => {
+  await using pg = await pgtemp({ snapshot: base, setup: `create table t (v text)` });
+  for (const end of [() => pg.reset(), () => pg.close()]) {
+    const tx = pg.sql.begin(async (sql) => {
+      await sql`insert into t (v) values ('a')`;
+      await tick();
+      return (await sql`select v from t`).length;
+    });
+    await end();
+    assertEquals(await tx, 1);
+  }
+});
+
+Deno.test("adversarial: overlapping resets and closes run in order", async () => {
+  await using pg = await pgtemp({ snapshot: base });
+  await Promise.all([pg.reset(), pg.reset()]);
+  assertEquals((await pg.sql`select 1 as n`)[0].n, 1);
+  await Promise.all([pg.reset(), pg.close(), pg.close()]);
+  assertEquals(pg.db.closed, true);
 });
 
 Deno.test("adversarial: bad setup SQL names the offending statement", async () => {

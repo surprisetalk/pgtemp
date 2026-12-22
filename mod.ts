@@ -57,8 +57,8 @@ export type Pgtemp = {
    * Restore `snap` exactly — data and DDL. With no argument, rebuild what
    * {@linkcode pgtemp} first returned. The listener survives either way, so
    * {@linkcode Pgtemp.url} and {@linkcode Pgtemp.port} stay valid, and so do
-   * connections you opened yourself. Session state (an open transaction, a
-   * `SET`) is lost.
+   * connections you opened yourself, except one inside a transaction: it is
+   * disconnected. Session state (a `SET`, a temp table) is lost.
    */
   reset: (snap?: Blob) => Promise<void>;
   /** Close the driver, listener, and backend. Idempotent. */
@@ -152,10 +152,13 @@ const refuseNamed = (data: Uint8Array) => {
   });
 };
 
-// A simple Query frame: 'Q', length (self-inclusive, type byte excluded), SQL.
-// Outside a transaction this is a no-op that warns, which is the right shape for
-// a cleanup that cannot know.
-const ROLLBACK = new Uint8Array([0x51, 0, 0, 0, 13, ...new TextEncoder().encode("rollback\0")]);
+// Sync, then a simple Query: type byte, length (self-inclusive, type byte excluded), SQL.
+// After a failed Parse or Bind, Postgres ignores every message up to a Sync, so a bare
+// Query would do nothing. Outside a transaction the rollback is a no-op that warns, which
+// is the right shape for a cleanup that cannot know.
+const ROLLBACK = new Uint8Array([0x53, 0, 0, 0, 4, 0x51, 0, 0, 0, 13, ...new TextEncoder().encode("rollback\0")]);
+
+const BUNDLED = "pgtemp"; // application_name of the bundled client, which tells its connection from the others
 
 // The transaction status after this batch: 'I' idle, 'T' in a transaction, 'E' in a
 // failed one, or 0 when the backend is still mid-statement (Parse and Bind answer
@@ -297,16 +300,26 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
     else leased = false;
   };
 
-  // NOTE: Before a backend goes away, roll back each open transaction and release its
-  // lease, so that queries already queued on `sql` finish on the old backend. Alternative:
-  // sql.end({ timeout }). It bounds the wait, but it kills those queries, and a connection
-  // that survives reset() would still hold the lease and block the new backend.
+  // NOTE: Before a backend goes away, disconnect each other client that is inside a
+  // transaction. Queries and transactions already started on `sql` finish on the old
+  // backend. Alternative: roll back but keep the connection. Its client still believes that
+  // it is in a transaction, so its next statements commit to the new backend. A client that
+  // sends Parse and Flush but no Sync still blocks the drain; no mainstream driver does.
   let draining = false;
-  let evict: (() => Promise<void>) | undefined; // set while a holder sits in a transaction between messages
+  let evict: (() => Promise<void>) | undefined; // set while another client sits in a transaction between messages
   const drain = async () => {
     draining = true;
     await evict?.();
     await sql.end();
+  };
+
+  // reset() and close() run one at a time, in call order: each one tears down the backend
+  // that the one before it left.
+  let last: Promise<void> = Promise.resolve();
+  const inOrder = (swap: () => Promise<void>) => {
+    const run = last.then(swap);
+    last = run.catch(() => {}); // the caller gets the error from `run`
+    return run;
   };
 
   const boot = async (snap: Blob | undefined, stmts: string[]) => {
@@ -368,6 +381,7 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
       // overlapping queries over a single connection, in order.
       max: 1,
       prepare: false, // see refuseNamed
+      connection: { application_name: BUNDLED },
       onnotice: opts.onnotice ?? (() => {}),
     });
   };
@@ -399,6 +413,10 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
       done();
     };
     socket.on("close", abandon);
+    const kill = () => {
+      socket.destroy();
+      return abandon();
+    };
 
     await fromNodeSocket(socket, {
       async onStartup() {
@@ -406,10 +424,16 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
       },
       async onMessage(
         data: Uint8Array,
-        { isAuthenticated }: { isAuthenticated: boolean },
+        { isAuthenticated, clientParams }: {
+          isAuthenticated: boolean;
+          clientParams?: Record<string, string | undefined>;
+        },
       ): Promise<Uint8Array | undefined> {
         if (!isAuthenticated) return;
-        if (data[0] === 88) return; // Terminate: pg-gateway closes the socket, and "close" releases the lease
+        if (data[0] === 88) { // Terminate. "close" can come much later, or never, if the client keeps its half open.
+          await abandon();
+          return;
+        }
         refuseNamed(data);
         if (!holds) {
           await lease();
@@ -438,8 +462,10 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
           const out = (await db.execProtocolRaw(data)).slice();
           const status = txStatus(out);
           if (status === IDLE) done();
-          else if (status && draining) await abandon();
-          else if (status) evict = abandon;
+          else if (status && clientParams?.application_name !== BUNDLED) {
+            if (draining) await kill();
+            else evict = kill;
+          }
           return out;
         } catch (e) {
           done();
@@ -449,13 +475,14 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
     });
   });
 
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    await drain();
-    await stop();
-    await db.close();
-  };
+  const close = () =>
+    inOrder(async () => {
+      if (closed) return;
+      closed = true;
+      await drain();
+      await stop();
+      await db.close();
+    });
 
   return {
     url,
@@ -472,27 +499,28 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
     },
     // reset(snap) restores that snapshot exactly. reset() rebuilds what pgtemp()
     // originally returned: a fresh backend seeded with opts.snapshot and opts.setup.
-    reset: async (snap?: Blob) => {
-      if (closed) throw new Error("pgtemp: reset() after close().");
-      if (snap) await assertSnapshot(snap); // validate before tearing anything down
-      await drain();
-      try {
-        // `ready` is replaced before the old backend closes, so that a query arriving
-        // on a surviving connection waits for the new one.
-        ready = (async () => {
-          await db.close();
-          await boot(snap ?? opts.snapshot, snap ? [] : setup);
-          draining = false;
-        })();
-        await ready;
-      } catch (e) {
-        // The old backend is already gone. Retire the instance so disposal
-        // doesn't double-close it and bury this error under "PGlite is closed".
-        closed = true;
-        await stop();
-        throw e;
-      }
-    },
+    reset: (snap?: Blob) =>
+      inOrder(async () => {
+        if (closed) throw new Error("pgtemp: reset() after close().");
+        if (snap) await assertSnapshot(snap); // validate before tearing anything down
+        await drain();
+        try {
+          // `ready` is replaced before the old backend closes, so that a query arriving
+          // on a surviving connection waits for the new one.
+          ready = (async () => {
+            await db.close();
+            await boot(snap ?? opts.snapshot, snap ? [] : setup);
+            draining = false;
+          })();
+          await ready;
+        } catch (e) {
+          // The old backend is already gone. Retire the instance so disposal
+          // doesn't double-close it and bury this error under "PGlite is closed".
+          closed = true;
+          await stop();
+          throw e;
+        }
+      }),
     close,
     [Symbol.asyncDispose]: close,
   };

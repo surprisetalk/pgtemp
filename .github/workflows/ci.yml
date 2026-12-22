@@ -48,7 +48,7 @@ jobs:
   # version field is the release trigger, so no tag is needed.
   publish:
     needs: [test, node, bun]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
