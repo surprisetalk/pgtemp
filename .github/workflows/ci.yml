@@ -4,10 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: denoland/setup-deno@v2
@@ -23,18 +25,38 @@ jobs:
   # pgtemp claims Deno, Node, and Bun compatibility on JSR; these keep it honest.
   node:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
-      - run: npm install --no-save @electric-sql/pglite@0.5.16 pg-gateway@0.3.0-beta.4 postgres@3.4.9
-      - run: node --experimental-strip-types smoke.ts
+      # The lock's npm keys are name@version, so these jobs test the versions that deno.lock pins.
+      - run: npm install --no-save $(jq -r '.npm | keys[]' deno.lock)
+      - run: node smoke.ts
 
   bun:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
-      - run: npm install --no-save @electric-sql/pglite@0.5.16 pg-gateway@0.3.0-beta.4 postgres@3.4.9
+      - run: npm install --no-save $(jq -r '.npm | keys[]' deno.lock)
       - run: bun smoke.ts
+
+  # Publishes when JSR has not seen deno.json's version, and skips it otherwise. The
+  # version field is the release trigger, so no tag is needed.
+  publish:
+    needs: [test, node, bun]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # JSR provenance via OIDC — no token needed
+    steps:
+      - uses: actions/checkout@v7
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - run: deno publish

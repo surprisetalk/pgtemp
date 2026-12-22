@@ -334,8 +334,8 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
   Received: ${e instanceof Error ? e.message : String(e)}
 
   The data dir format follows the Postgres major version, and a pgtemp upgrade
-  can change it. If you cache snapshots on disk, delete this one, and put the
-  pgtemp version in its cache key, as the readme's Snapshots section does.
+  can change it. If you cache snapshots on disk, delete this one, and hash
+  deno.lock in its cache key, as the readme's Snapshots section does.
 `,
           { cause: e },
         );

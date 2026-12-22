@@ -16,36 +16,32 @@ const run = async (name: string, fn: () => Promise<void>) => {
 };
 
 await run("connects and queries over node:net", async () => {
-  const pg = await pgtemp({
+  await using pg = await pgtemp({
     setup: `create table t (id int); insert into t values (42)`,
   });
   assert.ok(pg.port > 0);
   const [row] = await pg.sql`select id from t`;
   assert.equal(row.id, 42);
-  await pg.close();
 });
 
 await run("concurrent instances get distinct ports", async () => {
-  const a = await pgtemp();
-  const b = await pgtemp();
+  await using a = await pgtemp();
+  await using b = await pgtemp();
   assert.notEqual(a.port, b.port);
-  await a.close();
-  await b.close();
 });
 
 await run("overlapping queries stay ordered", async () => {
-  const pg = await pgtemp({ setup: `create table nums (n int)` });
+  await using pg = await pgtemp({ setup: `create table nums (n int)` });
   await Promise.all(
     Array.from({ length: 25 }, (_, i) => pg.sql`insert into nums values (${i})`),
   );
   const [row] = await pg
     .sql`select count(*)::int as c, sum(n)::int as s from nums`;
   assert.deepEqual([row.c, row.s], [25, 300]);
-  await pg.close();
 });
 
 await run("snapshot round-trips and reset keeps the port", async () => {
-  const pg = await pgtemp({ setup: `create table t (n int)` });
+  await using pg = await pgtemp({ setup: `create table t (n int)` });
   await pg.sql`insert into t values (1)`;
   const snap = await pg.snapshot();
   await pg.sql`insert into t values (2)`;
@@ -54,7 +50,6 @@ await run("snapshot round-trips and reset keeps the port", async () => {
   assert.equal(pg.port, port);
   const [row] = await pg.sql`select count(*)::int as c from t`;
   assert.equal(row.c, 1);
-  await pg.close();
 });
 
 await run("a garbage snapshot is rejected", async () => {

@@ -273,7 +273,7 @@ Deno.test("adversarial: a snapshot from another Postgres major names the fix", a
   tar.set(new TextEncoder().encode("17"), at + 512); // the file's body follows its 512-byte header
   const e = await assertRejects(() => pgtemp({ snapshot: new Blob([tar]) }));
   assertStringIncludes((e as Error).message, "could not boot this snapshot");
-  assertStringIncludes((e as Error).message, "pgtemp version in its cache key");
+  assertStringIncludes((e as Error).message, "deno.lock in its cache key");
 });
 
 // A gzip header is trivially forgeable and PGlite boots the result as an empty

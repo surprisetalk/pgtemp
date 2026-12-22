@@ -2,7 +2,7 @@
 
 Ephemeral in-memory Postgres for hermetic tests.
 
-Run `deno test --parallel` and each `Deno.test` receives an isolated DB.
+Run `deno test --parallel --allow-net --allow-read --allow-env` and each `Deno.test` receives an isolated DB.
 
 Implemented using [PGlite](https://pglite.dev) and [pg-gateway](https://github.com/supabase-community/pg-gateway).
 
@@ -89,7 +89,7 @@ const snapshot = await Deno.readFile(path).then((b) => new Blob([b]), async (e) 
 });
 ```
 
-Run tests with `--allow-write=/tmp/pgtemp`.
+To use this cache, also pass `--allow-write=/tmp/pgtemp`.
 
 Within one instance, `reset` swaps the backend without touching the listener, so `url` and `port` stay valid:
 
@@ -119,13 +119,13 @@ Two caveats, from the backend swap:
 ## Checks
 
 `.githooks/pre-commit` runs the offline checks: gitleaks, shellcheck, `deno fmt`, `deno lint`, `deno check`, the tests,
-and `deno publish --dry-run`. `jj ci` and `jj push` run it. In a git clone, run `deno task hooks` once. Two tests time a
-boot from a snapshot and a boot with no snapshot. They run only on the Mac, because their limits fit an M-series Mac.
+and `deno publish --dry-run`. `jj ci` and `jj push` run it. In a git clone, run `jj git init --colocate` and
+`deno task hooks` once. Two tests time a boot from a snapshot and a boot with no snapshot. They run only on the Mac,
+because their limits fit an M-series Mac.
 
 GitHub Actions runs the checks that need the network. On each push to main and each pull request, `ci.yml` runs
-`deno audit`, the deno checks, and the tests, plus a smoke test on Node and on Bun. On each push to main, `publish.yml`
-runs the checks again, then publishes the version in `deno.json` to JSR, or skips it when JSR already serves it. A
-failed run is the alert.
+`deno audit`, the deno checks, and the tests, plus a smoke test on Node and on Bun. When all of them pass on main, it
+publishes the version in `deno.json` to JSR, or skips it when JSR already serves it. A failed run is the alert.
 
 - NOTE: pgtemp has no live status check, and its snitch row has no command. Alternative: an hourly probe on pc that
   checks JSR, CI, and `deno audit`, and a status check that reads its result. It finds a new advisory between pushes,
