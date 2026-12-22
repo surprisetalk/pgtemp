@@ -282,9 +282,6 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
   // valid and `db`/`sql` are read through getters rather than captured.
   let db: PGlite;
   let sql: Sql;
-  // A connection accepted mid-swap must wait for the new backend rather than read
-  // the closed one out of `db`.
-  let ready: Promise<void>;
 
   // PGlite is one backend session, so connections take turns holding it — for a
   // whole transaction, not a message, or a pool's two halves interleave inside
@@ -303,19 +300,22 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
     else leased = false;
   };
 
-  // NOTE: Before a backend goes away, roll back each other client that is inside a
-  // transaction. Its next message then finds a failed transaction on the new backend, so
-  // its statements fail until it rolls back. Queries and transactions already started on
-  // `sql` finish on the old backend. Alternative: disconnect that client. It costs less
-  // code, but postgres.js then writes to a null socket and crashes the process. A client
-  // that sends Parse and Flush outside a transaction, then no Sync, still blocks the
-  // drain; no mainstream driver does.
+  // NOTE: drain() returns with the lease held, so a backend is never swapped inside a
+  // statement or a transaction, and no message reaches it until unlease(). It first rolls
+  // back each other client that is inside a transaction. That client's next message finds a
+  // failed transaction, so its statements fail until it rolls back. Queries and
+  // transactions already started on `sql` finish on the old backend. Alternative:
+  // disconnect that client. It costs less code, but postgres.js then writes to a null
+  // socket and crashes the process. A client that sends Parse and Flush, then no Sync,
+  // blocks the drain; no mainstream driver does.
   let draining = false;
-  let evict: (() => Promise<void>) | undefined; // set while another client is inside a transaction, between messages
+  let evict: (() => Promise<void>) | undefined; // set while another client is inside a transaction, between statements
   const drain = async () => {
     draining = true;
     await evict?.();
     await sql.end();
+    await lease();
+    draining = false;
   };
 
   // reset() and close() run one at a time, in call order: each one tears down the backend
@@ -392,7 +392,7 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
   };
 
   try {
-    await (ready = boot(opts.snapshot, setup));
+    await boot(opts.snapshot, setup);
   } catch (e) {
     await stop();
     throw e;
@@ -403,7 +403,6 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
     // bytes and settle nothing, so the backend only changes hands where the
     // backend itself says it is between transactions.
     let holds = false;
-    let inTx = false; // as of the last ReadyForQuery: a Parse or Bind inside a transaction reports no status
     const done = () => {
       if (!holds) return;
       holds = false;
@@ -426,9 +425,6 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
     };
 
     await fromNodeSocket(socket, {
-      async onStartup() {
-        await ready;
-      },
       async onMessage(
         data: Uint8Array,
         { isAuthenticated, clientParams }: {
@@ -448,10 +444,6 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
             holds = true;
           }
           evict = undefined;
-          // `ready` as well as the lease: a connection that outlived a swap can
-          // send the next query while the new backend is still booting, and must
-          // not be handed the closed one out of `db`.
-          await ready;
           // The client can die while it waits. Its "close" has already fired, so
           // nothing would release the backend after this message opens a transaction.
           if (socket.destroyed) {
@@ -462,9 +454,8 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
           lost = false;
           const out = await db.execProtocolRaw(data);
           const status = txStatus(out);
-          if (status) inTx = status !== IDLE;
           if (status === IDLE) done();
-          else if (inTx && clientParams?.application_name !== bundled) {
+          else if (status && clientParams?.application_name !== bundled) {
             if (draining) await lose();
             else evict = lose;
           }
@@ -508,20 +499,16 @@ export const pgtemp = async (opts: PgtempOpts = {}): Promise<Pgtemp> => {
         if (snap) await assertSnapshot(snap); // validate before tearing anything down
         await drain();
         try {
-          // `ready` is replaced before the old backend closes, so that a query arriving
-          // on a surviving connection waits for the new one.
-          ready = (async () => {
-            await db.close();
-            await boot(snap ?? opts.snapshot, snap ? [] : setup);
-            draining = false;
-          })();
-          await ready;
+          await db.close();
+          await boot(snap ?? opts.snapshot, snap ? [] : setup);
         } catch (e) {
           // The old backend is already gone. Retire the instance so disposal
           // doesn't double-close it and bury this error under "PGlite is closed".
           closed = true;
           await stop();
           throw e;
+        } finally {
+          unlease();
         }
       }),
     close,

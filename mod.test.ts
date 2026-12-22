@@ -37,9 +37,6 @@ import type { Socket } from "node:net";
 import type { Buffer } from "node:buffer";
 import { pgtemp } from "./mod.ts";
 
-// TODO: You: approve fewer tests before a push. Tests here merged into others that make the same assertions, and
-// smoke.ts dropped three cases that this file covers on Deno only: distinct ports, a garbage snapshot, and a bare boot.
-
 // Every test boots from this one, because a boot from a snapshot skips initdb. The
 // recipe is the one in the cold-boot warning and the readme, word for word, so that
 // a run here proves it.
@@ -460,12 +457,41 @@ Deno.test("adversarial: reset and close do not wait on another connection's open
 
   const others = [await open(pg.port), await open(pg.port)] as const;
   await block(...others);
-  others[0].write(parse("", "select 1")); // mid-statement, still inside its transaction
-  await tick();
   const last = pg.sql`insert into t (v) values ('last')`.execute();
   await pg.close();
   await last;
   for (const other of others) other.destroy();
+});
+
+// Between the Execute of a commit and its Sync, the client is out of its transaction but
+// the server has not said so yet. A reset has to wait for that Sync.
+Deno.test("adversarial: a reset waits for the Sync of a begin or a commit", async () => {
+  await using pg = await pgtemp({ snapshot: base, setup: `create table t (v text)` });
+  const socket = await open(pg.port);
+  const split = async (sql: string) => {
+    socket.write(parse("", sql));
+    socket.write(new Uint8Array([0x42, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0])); // Bind
+    socket.write(new Uint8Array([0x45, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0x48, 0, 0, 0, 4])); // Execute, Flush
+    await tick();
+    const reset = pg.reset();
+    await tick();
+    socket.write(new Uint8Array([0x53, 0, 0, 0, 4])); // Sync
+    const status = await untilReady(socket);
+    await reset;
+    return status;
+  };
+  socket.write(query("begin; insert into t (v) values ('old')"));
+  assertEquals(await untilReady(socket), "T");
+  assertEquals(await split("commit"), "I");
+  assertEquals([...await pg.sql`select v from t`], []);
+
+  assertEquals(await split("begin"), "T");
+  socket.write(query("insert into t (v) values ('leak')"));
+  assertEquals(await untilReady(socket), "E");
+  socket.write(query("rollback"));
+  assertEquals(await untilReady(socket), "I");
+  assertEquals([...await pg.sql`select v from t`], []);
+  socket.destroy();
 });
 
 Deno.test("adversarial: a statement with no Sync dies with its client", async () => {
